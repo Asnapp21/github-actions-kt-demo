@@ -1,0 +1,158 @@
+name: Demo - Deploy to Production (simulated)
+
+# DEMO MODE: no AWS account, credentials or EC2 are used. Every AWS / IIS / PostgreSQL step
+# below only prints the logs the real pipeline would produce. The build, zip, artifact,
+# approval gate and the file backup/swap are REAL.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # required in the real pipeline for AWS OIDC (harmless here)
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  WEB_PROJECT: src/PortalWebApp/PortalWebApp.csproj
+  DBUP_PROJECT: src/PortalWebApp/PortalDbUp/PortalDbUp.csproj
+
+jobs:
+  build-and-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Publish PortalWebApp (includes wwwroot/js/dashboard.js)
+        run: dotnet publish $env:WEB_PROJECT -c Release -o publish/web
+
+      - name: Publish PortalDbUp (includes Scripts/001_AddAuditColumns.sql)
+        run: dotnet publish $env:DBUP_PROJECT -c Release -o publish/dbup
+
+      - name: Verify the files we care about are in the publish output
+        run: |
+          foreach ($f in 'publish/web/PortalWebApp.dll','publish/web/wwwroot/js/dashboard.js','publish/dbup/PortalDbUp.dll','publish/dbup/Scripts/001_AddAuditColumns.sql') {
+            if (-not (Test-Path $f)) { throw "Missing expected file: $f" }
+            Write-Host "OK  $f"
+          }
+
+      - name: Zip packages
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Compress-Archive -Path publish/web/*  -DestinationPath package/PortalWebApp.zip -Force
+          Compress-Archive -Path publish/dbup/* -DestinationPath package/PortalDbUp.zip  -Force
+          Get-ChildItem package | Format-Table Name, Length
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: portal-release-${{ github.run_number }}
+          path: package/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy-production:
+    needs: build-and-package
+    runs-on: windows-latest
+    environment: production        # <-- pauses here until a required reviewer approves
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: portal-release-${{ github.run_number }}
+          path: release
+
+      - name: Unpack release
+        run: |
+          Expand-Archive release/PortalWebApp.zip -DestinationPath release/web  -Force
+          Expand-Archive release/PortalDbUp.zip  -DestinationPath release/dbup -Force
+          Get-ChildItem release -Recurse -Include *.zip,dashboard.js,*.sql | Select-Object -ExpandProperty FullName
+
+      - name: "[SIMULATED] Authenticate to AWS via OIDC (no stored keys)"
+        run: |
+          Write-Host "Requesting GitHub OIDC token (audience: sts.amazonaws.com)"
+          Write-Host "subject: repo:${{ github.repository }}:environment:production"
+          Start-Sleep -Seconds 2
+          Write-Host "aws sts assume-role-with-web-identity --role-arn arn:aws:iam::123456789012:role/github-actions-prod-deploy"
+          Write-Host "Assumed role. Temporary credentials valid for 1 hour. (No long-lived AWS keys exist in GitHub.)"
+
+      - name: "[SIMULATED] Upload release package to S3"
+        run: |
+          $hash = (Get-FileHash release/PortalWebApp.zip -Algorithm SHA256).Hash.Substring(0,16)
+          Write-Host "aws s3 cp release/PortalWebApp.zip s3://acme-prod-releases/portal/${{ github.run_number }}/PortalWebApp.zip"
+          Write-Host "aws s3 cp release/PortalDbUp.zip  s3://acme-prod-releases/portal/${{ github.run_number }}/PortalDbUp.zip"
+          Start-Sleep -Seconds 2
+          Write-Host "upload complete. sha256(WebApp)=$hash..."
+
+      - name: "[SIMULATED] Read DB connection string from AWS Secrets Manager"
+        run: |
+          Write-Host "aws secretsmanager get-secret-value --secret-id prod/portal/postgres"
+          Start-Sleep -Seconds 1
+          Write-Host "Secret retrieved: Host=***  Database=***  Username=***  Password=***"
+          Write-Host "(value is masked and held in memory only - never in the repo, never in the logs)"
+
+      - name: "[SIMULATED] Trigger the server script on the Windows EC2 via AWS SSM"
+        run: |
+          Write-Host "aws ssm send-command --document-name AWS-RunPowerShellScript --targets Key=tag:Role,Values=portal-prod"
+          Start-Sleep -Seconds 2
+          Write-Host "CommandId: 11111111-2222-3333-4444-555555555555  Status: InProgress -> Success"
+          Write-Host "---- output from EC2 i-0abc123def456 follows ----"
+
+      - name: "[SIMULATED] Run DbUp against production PostgreSQL (database FIRST)"
+        run: |
+          $scripts = Get-ChildItem release/dbup/Scripts -Filter *.sql | Sort-Object Name
+          Write-Host "PortalDbUp.exe (connection string from Secrets Manager)"
+          Write-Host "Beginning database upgrade"
+          Write-Host "Checking whether journal table exists.."
+          Write-Host "Fetching list of already executed scripts."
+          foreach ($s in $scripts) {
+            Start-Sleep -Seconds 1
+            Write-Host "Executing Database Server script '$($s.Name)'"
+            Get-Content $s.FullName | ForEach-Object { Write-Host "    $_" }
+          }
+          Write-Host "Upgrade successful. Exit code 0 -> safe to continue to IIS."
+
+      - name: "[SIMULATED SERVER, REAL FILE OPS] IIS stop / backup / swap / start"
+        run: |
+          # A throw-away folder stands in for C:\inetpub\wwwroot\Portal on the EC2 box.
+          $site   = Join-Path $env:RUNNER_TEMP 'fake-iis/Portal'
+          $backup = Join-Path $env:RUNNER_TEMP 'fake-iis/backups'
+          $stamp  = Get-Date -Format 'yyyyMMdd-HHmmss'
+          New-Item -ItemType Directory -Force -Path "$site/wwwroot/js", $backup | Out-Null
+          Set-Content "$site/wwwroot/js/dashboard.js" "// OLD version currently live"
+          Set-Content "$site/PortalWebApp.dll" "old-binary"
+
+          Write-Host "==> Stop-WebAppPool -Name PortalAppPool   (releases the locked DLLs)"
+          Start-Sleep -Seconds 2
+          Write-Host "    PortalAppPool state: Stopped"
+
+          Write-Host "==> Backup current site to $backup\Portal-$stamp.zip"
+          Compress-Archive -Path "$site/*" -DestinationPath "$backup/Portal-$stamp.zip"
+          Get-ChildItem $backup | Format-Table Name, Length
+
+          Write-Host "==> Swap DLLs + JS from the release package"
+          Copy-Item release/web/* -Destination $site -Recurse -Force
+          $new = (Get-FileHash "$site/wwwroot/js/dashboard.js").Hash.Substring(0,12)
+          Write-Host "    dashboard.js is now the NEW version (sha256 $new...)"
+          Get-Content "$site/wwwroot/js/dashboard.js" | Select-Object -First 2 | ForEach-Object { Write-Host "    $_" }
+
+          Write-Host "==> Start-WebAppPool -Name PortalAppPool"
+          Start-Sleep -Seconds 2
+          Write-Host "    PortalAppPool state: Started"
+          Write-Host "==> Smoke test: GET http://localhost/health -> 200 OK (simulated)"
+
+      - name: Deployment summary
+        run: |
+          $md = @"
+          ## Production deploy (DEMO MODE)
+          | Item | Value |
+          |---|---|
+          | Run | #${{ github.run_number }} |
+          | Commit | ``${{ github.sha }}`` |
+          | Triggered by | @${{ github.actor }} |
+          | Result | Success (simulated AWS/IIS, real build + package) |
+          "@
+          $md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
